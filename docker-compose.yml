@@ -17,7 +17,7 @@ services:
       # Порог слияния при автоопределении числа спикеров. Больше — кластеров
       # меньше (риск склеить разных людей), меньше — больше (риск разрезать
       # одного). DEFAULT DIARIZATION_THRESHOLD=0.6 
-      - DIARIZATION_THRESHOLD=1.1
+      - DIARIZATION_THRESHOLD=0.6
       # Не брать в эмбеддинг кадры, где одновременно говорят двое: чужой голос
       # в «чистом» эмбеддинге сдвигает его к соседнему спикеру. Если чистой речи
       # меньше min_speech_seconds, берётся вся маска, как раньше.
@@ -27,8 +27,11 @@ services:
       # («угу», «да») ниже порога выпадают из разметки. DIARIZATION_MIN_SPEECH_SEC=0.3
       # возвращает их, но короткие эмбеддинги шумные: используйте вместе с
       # DIARIZATION_RELIABLE_SEC (см. clustering.py).
-      - DIARIZATION_MIN_SPEECH_SEC=0.5
+      - DIARIZATION_RELIABLE_SEC=1.5
+      - DIARIZATION_MIN_SPEECH_SEC=0.8
       - DIARIZATION_EDGE_WEIGHT=1
+      - DIARIZATION_POST_MERGE_DIST=0.55 #default 0.45, Если стало слипаться два реальных человека, уменьшите DIARIZATION_POST_MERGE_DIST до 0.35.Если всё ещё лишние спикеры, увеличьте его до 0.5–0.55.
+      - DIARIZATION_POST_MERGE_CONFLICT=0.2 #0.05 
     volumes:
       - hf_cache:/app/.hf_cache
       - tg-session:/data

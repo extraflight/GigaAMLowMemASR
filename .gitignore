@@ -103,6 +103,7 @@ htmlcov/
 offline/
 .opencode-*/
 .worktrees/
+*.session
 
 # Keep the example env file tracked
 !.env.example
