@@ -14,7 +14,6 @@ import importlib
 _LAZY = {
     'AudioConverter':          ('.audio_converter', 'AudioConverter'),
     'TimeFormatter':           ('.time_formatter', 'TimeFormatter'),
-    'apply_torch_load_patch':  ('.torch_patch', 'apply_torch_load_patch'),
 }
 
 __all__ = list(_LAZY)

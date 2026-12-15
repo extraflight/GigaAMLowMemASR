@@ -106,3 +106,5 @@ offline/
 
 # Keep the example env file tracked
 !.env.example
+opencode.jsonc
+telethon_diag_host.session

@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-DIARIZATION_BACKENDS = ("pyannote", "sortformer", "onnx")
-_DIARIZATION_BACKEND_ALIASES = {
-    "pyannote": "pyannote",
-    "sortformer": "sortformer",
-    "nvidia": "sortformer",
-    "onnx": "onnx",
-}
+DIARIZATION_BACKENDS = ("onnx",)
+_DIARIZATION_BACKEND_ALIASES = {"onnx": "onnx"}
 
 
 def normalize_diarization_backend(backend: str | None) -> str:
     """Возвращает каноническое имя backend диаризации."""
-    normalized = str(backend or "pyannote").strip().lower()
+    normalized = str(backend or "onnx").strip().lower()
     try:
         return _DIARIZATION_BACKEND_ALIASES[normalized]
     except KeyError as exc:

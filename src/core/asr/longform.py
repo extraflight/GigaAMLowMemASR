@@ -1,17 +1,14 @@
-"""Общие части long-form распознавания для ASR backend-ов.
+"""Общие части long-form распознавания для ONNX ASR backend-а.
 
-Все три backend-а (PyTorch, ONNX, MLX) режут файл на окна одинаково
-(``chunking.plan_audio_chunks``) и одинаково собирают из окон сегменты:
-сшивка перекрытий, обрезка слов по номинальному интервалу окна, монотонный
-прогресс. Цикл сборки живёт здесь один раз; backend-ы отличаются только
-декодированием окна и параметрами (минимальная длина окна, округление
-времён слов).
+Backend режет файл на окна одинаково (``chunking.plan_audio_chunks``) и
+собирает из окон сегменты: сшивка перекрытий, обрезка слов по номинальному
+интервалу окна, монотонный прогресс. Цикл сборки живёт здесь один раз;
+backend отличается только декодированием окна и параметрами (минимальная
+длина окна, округление времён слов).
 """
 
 from __future__ import annotations
 
-import hashlib
-import os
 import time
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextlib import contextmanager
@@ -21,7 +18,6 @@ from ...utils.cancellation import CancelCheck, raise_if_cancelled
 from ..progress import ProgressCallback
 from .chunking import AudioChunk, normalize_chunk_words, stitch_chunk
 from .types import TranscriptionSegment, TranscriptionWord
-from .vad import VadSegmenter, VadUnavailableError
 
 # Декодировать окно: (текст, слова с абсолютными временами или None).
 DecodeWindow = Callable[[AudioChunk], "tuple[str, list[TranscriptionWord] | None]"]
@@ -59,60 +55,6 @@ class VadFailureMemo:
         if _now() - self._failed_at >= VAD_RETRY_COOLDOWN_SECONDS:
             return None
         return self._reason
-
-
-def pyannote_vad_key(device: str) -> tuple[str | None, tuple[bytes, str]]:
-    """(HF-токен, ключ кэша): сегментер пересоздаётся при смене токена или устройства."""
-    token = os.getenv("HF_TOKEN", "").strip() or None
-    fingerprint = hashlib.sha256((token or "").encode()).digest()
-    return token, (fingerprint, device)
-
-
-class VadSegmenterCache:
-    """Сегментер VAD для pyannote-backend-ов (PyTorch, MLX).
-
-    Сегментер переиспользуется, пока не сменился ключ (токен, устройство).
-    Любой сбой сегментации сбрасывает его; сбой инициализации
-    (``VadUnavailableError``) запоминается на ``VAD_RETRY_COOLDOWN_SECONDS``.
-    """
-
-    def __init__(self, factory: Callable[..., VadSegmenter]):
-        self._factory = factory
-        self.segmenter: VadSegmenter | None = None
-        self.key: Hashable | None = None
-        self.failure = VadFailureMemo()
-
-    def segment(
-        self,
-        key: Hashable,
-        audio_path: str,
-        *,
-        audio_duration: float,
-        **factory_kwargs: Any,
-    ) -> list[tuple[float, float]]:
-        if self.failure.blocked(key) is not None:
-            # Не запоминаем этот отказ заново: иначе пауза перед повтором
-            # продлевалась бы каждым файлом и никогда не истекала.
-            raise VadUnavailableError("previous VAD initialization failed")
-        try:
-            if self.segmenter is None or self.key != key:
-                self.segmenter = self._factory(**factory_kwargs)
-                self.key = key
-                self.failure.clear()
-            return self.segmenter.segment_file(audio_path, audio_duration=audio_duration)
-        except Exception as exc:
-            self.segmenter = None
-            self.key = None
-            if isinstance(exc, VadUnavailableError):
-                self.failure.remember(key, str(exc))
-            else:
-                self.failure.clear()
-            raise
-
-    def reset(self) -> None:
-        self.segmenter = None
-        self.key = None
-        self.failure.clear()
 
 
 def assemble_segments(

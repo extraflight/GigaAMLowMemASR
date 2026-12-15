@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -78,6 +79,7 @@ class OnnxBackend:
         self._vad_segmenter: VadSegmenter | None = None
         self._vad_failure = VadFailureMemo()
         self._logger: Callable[[str], None] | None = None
+        self._load_error: str | None = None
         self._inference_lock = threading.Lock()
 
     @staticmethod
@@ -92,6 +94,10 @@ class OnnxBackend:
             accept_flat_root=True,
         )
 
+    def load_error(self) -> str | None:
+        """Текст последней ошибки загрузки (для диагностики)."""
+        return self._load_error
+
     def _bundled_download_root(self) -> str | None:
         # Строка: попадает в diagnostics()/health, которые сериализуются в JSON.
         path = self.model_location().path
@@ -100,7 +106,7 @@ class OnnxBackend:
     def _create_model(self, selection: ProviderSelection) -> Any:
         factory = self._model_factory or self._load_onnx_model
         location = self.model_location()
-        
+
         # Опции сессии: один поток CPU для стабильности на слабых устройствах.
         import onnxruntime as _ort  # noqa: PLC0415
 
@@ -109,46 +115,20 @@ class OnnxBackend:
         sess_options.inter_op_num_threads = 1  # один поток для параллельных операций
         sess_options.execution_mode = _ort.ExecutionMode.ORT_SEQUENTIAL  # последовательно
         sess_options.graph_optimization_level = _ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        
-        kwargs: dict[str, Any] = {
-            "path": location.path,
-            "quantization": self.quantization,
-            "providers": onnx_session_providers(selection),
-            "preprocessor_config": {"use_numpy_preprocessors": False},
-        }
-        if location.offline is not None:
-            kwargs["offline"] = location.offline
 
-        # Пробуем передать sess_options (совместимость с разными версиями onnx-asr)
-        try:
-            kwargs["sess_options"] = sess_options
-            raw_model = factory(onnx_model_name(self.model_revision), **kwargs)
-        except TypeError:
-            # Старая версия onnx-asr не принимает sess_options
-            # Используем Manager с config
-            from onnx_asr.loader import Manager  # noqa: PLC0415
-            
-            config = {
-                "sess_options": sess_options,
-                "providers": onnx_session_providers(selection),
-                "provider_options": None,
-            }
-            manager = Manager(
-                providers=onnx_session_providers(selection),
-                preprocessor_config={"use_numpy_preprocessors": False},
-            )
-            raw_model = manager.create_asr(
-                onnx_model_name(self.model_revision),
-                location.path,
-                quantization=self.quantization,
-                offline=location.offline if location.offline is not None else None,
-                config=config,
-            )
-        
-        return raw_model.with_timestamps()
+        return factory(
+            onnx_model_name(self.model_revision),
+            path=location.path,
+            quantization=self.quantization,
+            providers=onnx_session_providers(selection),
+            preprocessor_config={"use_numpy_preprocessors": False},
+            offline=location.offline,
+            sess_options=sess_options,
+        ).with_timestamps()
 
     def load(self, logger: Callable[[str], None] | None = None) -> bool:
         self._logger = logger
+        self._load_error = None
         if self.model is not None:
             return True
 
@@ -173,6 +153,16 @@ class OnnxBackend:
             self.model = None
             self.provider_selection = None
             self.device = None
+            # Полный traceback — в системный лог, чтобы причина не терялась.
+            logging.getLogger(__name__).exception(
+                "OnnxBackend.load: не удалось загрузить модель '%s' из %s",
+                self.model_revision,
+                self.model_location(),
+            )
+            # Короткую причину сохраняем для диагностики бота.
+            self._load_error = (
+                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            )
             if logger:
                 logger(f"Не удалось загрузить модель распознавания (ONNX):\n{exc}")
             return False

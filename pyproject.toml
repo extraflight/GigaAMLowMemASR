@@ -14,11 +14,8 @@ select = ["E", "F", "W", "I", "UP", "B"]
 ignore = ["E501", "B008"]
 
 [tool.ruff.lint.per-file-ignores]
-# В тестах: F811 (переопределение фикстур), F841 (QApplication держим ссылкой, но не используем)
+# В тестах оставляем послабления для фикстур/служебных ссылок.
 "tests/*" = ["F811", "F841"]
-# api.py/cli.py: импорты намеренно идут после применения патчей и настройки окружения
-"api.py" = ["E402"]
-"cli.py" = ["E402"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -28,3 +25,6 @@ filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::UserWarning",
 ]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]

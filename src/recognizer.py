@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import gc
-import glob
 import logging
 import os
 import shutil
@@ -23,14 +22,21 @@ import time as _time
 from collections.abc import Callable
 from pathlib import Path
 
+from src.chunk_merge import merge_chunks
+from src.config import AUDIO_PREPROCESSING_MODE
+from src.core import formatters
 from src.core.model_loader import ModelLoader
 from src.core.progress import ProgressEvent
 from src.services.transcription_service import build_processor
+from src.utils.audio_converter import AudioConverter
 
 logger = logging.getLogger(__name__)
 
 # Длина одной части в секундах. 0 — не резать (старое поведение).
 CHUNK_SEC = int(os.getenv("CHUNK_SECONDS", "900"))
+OVERLAP_SEC = max(0, int(os.getenv("CHUNK_OVERLAP_SECONDS", "30")))
+if CHUNK_SEC > 0:
+    OVERLAP_SEC = min(OVERLAP_SEC, CHUNK_SEC // 2)
 FFMPEG_TIMEOUT_SEC = 60 * 60
 # Логировать RSS раз в ~20 с по ходу обработки (уровень WARNING, виден при LOG_LEVEL=WARNING).
 LOG_RSS = os.getenv("LOG_RSS", "1") == "1"
@@ -70,45 +76,43 @@ def _trim_memory() -> None:
         pass
 
 
-def _fmt_ts(sec: float) -> str:
-    sec = int(sec)
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+def _ffmpeg(*args: str) -> None:
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", *args],
+        check=True,
+        timeout=FFMPEG_TIMEOUT_SEC,
+        stdin=subprocess.DEVNULL,
+    )
 
 
-def _split_audio(src: str, out_dir: str) -> list[str]:
-    """Одним проходом ffmpeg: 16 кГц моно WAV, нарезка на части по CHUNK_SEC.
-
-    Возвращает список путей по порядку или [] при неудаче (тогда обрабатываем
-    исходный файл целиком, как раньше).
-    """
+def _split_audio(src: str, out_dir: str) -> list[tuple[str, int]]:
+    """[(путь части, начало в секундах)] или [] при неудаче."""
     if CHUNK_SEC <= 0:
         return []
     if shutil.which("ffmpeg") is None:
         logger.warning("ffmpeg не найден, нарезка на части отключена")
         return []
 
-    pattern = os.path.join(out_dir, "chunk_%03d.wav")
+    full = os.path.join(out_dir, "full.wav")
     try:
-        subprocess.run(
-            [
-                "ffmpeg", "-nostdin", "-v", "error", "-y",
-                "-i", src,
-                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                "-f", "segment", "-segment_time", str(CHUNK_SEC),
-                "-reset_timestamps", "1",
-                pattern,
-            ],
-            check=True,
-            timeout=FFMPEG_TIMEOUT_SEC,
-            stdin=subprocess.DEVNULL,
-        )
-    except (subprocess.SubprocessError, OSError) as exc:
+        _ffmpeg("-i", src, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", full)
+        duration = float(AudioConverter.get_media_duration(full) or 0)
+        if duration <= 0:
+            return []
+        chunks: list[tuple[str, int]] = []
+        start = 0
+        while not chunks or start + OVERLAP_SEC < duration:
+            path = os.path.join(out_dir, f"chunk_{len(chunks):03d}.wav")
+            _ffmpeg("-ss", str(start), "-t", str(CHUNK_SEC + OVERLAP_SEC), "-i", full, "-c", "copy", path)
+            chunks.append((path, start))
+            start += CHUNK_SEC
+        return chunks
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
         logger.warning("Нарезка через ffmpeg не удалась: %s", exc)
         return []
-
-    return sorted(glob.glob(os.path.join(out_dir, "chunk_*.wav")))
+    finally:
+        if os.path.exists(full):
+            os.unlink(full)
 
 
 class Recognizer:
@@ -165,9 +169,7 @@ class Recognizer:
         except RuntimeError:
             raise
         except Exception as exc:
-            error_msg = (
-                f"❌ Критическая ошибка при загрузке модели: {type(exc).__name__}: {exc}"
-            )
+            error_msg = f"❌ Критическая ошибка при загрузке модели: {type(exc).__name__}: {exc}"
             logger.error(error_msg)
             raise RuntimeError(error_msg) from exc
 
@@ -249,7 +251,7 @@ class Recognizer:
 
             owned = bool(chunks)  # части — наши временные файлы
             if not chunks:
-                chunks = [audio_path]
+                chunks = [(audio_path, 0)]
 
             n = len(chunks)
             # Один процессор на весь файл: ONNX-модели диаризации грузятся один раз,
@@ -261,12 +263,13 @@ class Recognizer:
                 progress_callback=None,
                 diarization_backend="onnx",
             )
-            texts: list[str] = []
+            parts: list[tuple[float, list[dict]]] = []
             diar_errors: list[str] = []
             prep_time = split_time
             transcribe_time = 0.0
+            speakers = num_speakers if num_speakers is not None else self._num_speakers
 
-            for i, path in enumerate(chunks):
+            for i, (path, chunk_start) in enumerate(chunks):
                 cb = progress_callback
                 if n > 1 and progress_callback is not None:
                     prefix = f"Часть {i + 1}/{n}. "
@@ -277,12 +280,11 @@ class Recognizer:
                 label = f"Часть {i + 1}/{n}" if n > 1 else "Файл"
                 logger.warning("%s: старт, RSS %.0f МБ", label, _rss_mb())
 
-                text, res = self._run_one(
+                res = self._run_one(
                     processor,
                     path,
                     diarize=diarize,
-                    speaker_names=speaker_names,
-                    num_speakers=num_speakers,
+                    num_speakers=speakers,
                     progress_callback=cb,
                 )
 
@@ -297,16 +299,32 @@ class Recognizer:
                         pass
                 gc.collect()
                 logger.warning(
-                    "%s: готово, RSS %.0f МБ, пик %.0f МБ", label, _rss_mb(), _rss_peak_mb()
+                    "%s: готово, RSS %.0f МБ, пик %.0f МБ",
+                    label,
+                    _rss_mb(),
+                    _rss_peak_mb(),
                 )
 
-                if n > 1:
-                    text = f"[{_fmt_ts(i * CHUNK_SEC)}]\n{text}"
-                texts.append(text)
+                parts.append((chunk_start, res.get("utterances") or []))
                 prep_time += res.get("preprocessing_time", 0.0)
                 transcribe_time += res.get("transcription_time", 0.0)
 
-            full_text = "\n\n".join(texts)
+            merged, uncertain = merge_chunks(parts, OVERLAP_SEC, speakers if diarize else None)
+            has_speakers = diarize and any(u.get("speaker") for u in merged)
+            if has_speakers:
+                if speaker_names:
+                    # Ключи из bot.py: speaker_1. Метки в репликах: Спикер №1.
+                    names = {key.replace("speaker_", "Спикер №"): value for key, value in speaker_names.items()}
+                    for u in merged:
+                        if u.get("speaker"):
+                            u["speaker"] = names.get(u["speaker"], u["speaker"])
+                full_text = formatters.generate_diarized_text(merged)
+            else:
+                full_text = formatters.generate_plain_text(merged)
+            if not full_text.strip():
+                full_text = "Распознавание не вернуло текст"
+            elif has_speakers and uncertain:
+                full_text = "⚠️ Метки спикеров между частями могли перепутаться.\n\n" + full_text
             stats = {
                 "char_count": len(full_text),
                 "total_time": _time.time() - start_time,
@@ -347,18 +365,15 @@ class Recognizer:
         path: str,
         *,
         diarize: bool,
-        speaker_names: dict[str, str] | None,
         num_speakers: int | None,
         progress_callback: Callable[[str], None] | None,
-    ) -> tuple[str, dict]:
-        """Обработать один файл (часть) и вернуть (текст, результат процессора)."""
+    ) -> dict:
+        """Обработать один файл (часть), извлечь текст из сохранённых файлов."""
         output_dir = str(Path(path).parent)
-        stem = Path(path).stem
-        diarize_path = Path(output_dir) / f"{stem}_diarize.txt"
-        txt_path = Path(output_dir) / f"{stem}.txt"
 
         seen_stages: set[str] = set()
         last_rss_log = 0.0
+        result = None
 
         def _progress(event: ProgressEvent) -> None:
             nonlocal last_rss_log
@@ -409,8 +424,9 @@ class Recognizer:
                 num_speakers=(
                     num_speakers if num_speakers is not None else self._num_speakers
                 ),
-                speaker_names=speaker_names,
-                output_formats=["txt"],
+                speaker_names=None,
+                output_formats=["txt", "txt_diarize"] if diarize else ["txt"],
+                audio_preprocessing_mode=AUDIO_PREPROCESSING_MODE,
             )
 
             if not result["success"]:
@@ -418,21 +434,32 @@ class Recognizer:
                     f"Ошибка обработки: {result.get('error', 'неизвестная')}"
                 )
 
-            if diarize and diarize_path.exists():
-                text = diarize_path.read_text(encoding="utf-8")
-            elif txt_path.exists():
-                text = txt_path.read_text(encoding="utf-8")
-            else:
-                text = result.get("text", "Распознавание не вернуло текст")
+            text = "Распознавание не вернуло текст"
+            if diarize:
+                diarize_files = [
+                    f for f in result["saved_files"] if f.endswith("_diarize.txt")
+                ]
+                if diarize_files:
+                    text = Path(diarize_files[0]).read_text(encoding="utf-8")
+            if text == "Распознавание не вернуло текст":
+                txt_files = [
+                    f
+                    for f in result["saved_files"]
+                    if f.endswith(".txt") and not f.endswith("_diarize.txt")
+                ]
+                if txt_files:
+                    text = Path(txt_files[0]).read_text(encoding="utf-8")
+            result["text"] = text
 
-            return text, result
+            return result
 
         finally:
-            for p in (diarize_path, txt_path):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if result is not None:
+                for saved in result["saved_files"]:
+                    try:
+                        os.unlink(saved)
+                    except OSError:
+                        logger.debug("Не удалось удалить %s", saved, exc_info=True)
             processor.progress_callback = None
             gc.collect()
 

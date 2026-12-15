@@ -10,9 +10,6 @@ from typing import TypedDict
 import numpy as np
 from typing_extensions import NotRequired
 
-from ..progress import ProgressCallback  # noqa: F401 — публичный реэкспорт
-from ..runtime_options import parse_bool, validate_backend_name  # noqa: F401 — публичный реэкспорт
-
 
 class TranscriptionWord(TypedDict):
     """One recognized word with absolute audio timestamps."""

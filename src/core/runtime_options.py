@@ -2,13 +2,12 @@
 
 src.config не может импортировать src.core.asr (пакет тянет backend-ы, а они —
 сам config), поэтому списки и проверки живут здесь, в модуле без зависимостей.
-Прежде одни и те же множества были выписаны в config, asr/types, ModelLoader и
-transcription_service по отдельности.
 """
 
 from __future__ import annotations
 
-ASR_BACKENDS = ("auto", "mlx", "onnx", "pytorch")
+# Проект ONNX-only: оставляем "auto" как совместимый алиас для "onnx".
+ASR_BACKENDS = ("auto", "onnx")
 ONNX_PROVIDERS = ("auto", "cpu", "cuda", "tensorrt", "coreml", "directml")
 
 _TRUE = {"1", "true", "t", "yes", "y", "on", "enable", "enabled"}
@@ -16,9 +15,11 @@ _FALSE = {"0", "false", "f", "no", "n", "off", "disable", "disabled"}
 
 
 def validate_backend_name(value: str | None) -> str:
-    normalized = (value or "").strip().lower()
+    normalized = (value or "").strip().lower() or "onnx"
     if normalized not in ASR_BACKENDS:
-        raise ValueError(f"Unsupported ASR backend: {normalized}")
+        raise ValueError(
+            f"Unsupported ASR backend: {normalized}. This project supports ONNX only."
+        )
     return normalized
 
 

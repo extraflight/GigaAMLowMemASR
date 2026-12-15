@@ -58,8 +58,8 @@ class DiarizationOutcome:
     utterances: list
     applied: bool = False
     error: str | None = None
-    # Диаризацию запросили и она могла запуститься (для pyannote есть токен):
-    # тогда об отсутствии файлов _diarize* стоит предупредить.
+    # Диаризация ONNX запускается без токена; если она запросена, но файлов
+    # _diarize* нет — стоит предупредить пользователя.
     attempted: bool = False
 
 

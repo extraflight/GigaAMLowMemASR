@@ -146,6 +146,67 @@ def _cluster_valid(
             nearest[index] = int(np.argmin(distances[index]))
             nearest_distance[index] = distances[index, nearest[index]]
 
+    merge_dist = float(os.getenv("DIARIZATION_POST_MERGE_DIST", "0.45"))
+    max_conflict = float(os.getenv("DIARIZATION_POST_MERGE_CONFLICT", "0.05"))
+    if target is None and merge_dist > 0:
+        while True:
+            idx = np.flatnonzero(active)
+            if len(idx) < 2:
+                break
+            sub = centroids[idx]
+            dist = _cosine_distance(sub, sub.T)
+            best, best_d = None, merge_dist
+            for a in range(len(idx)):
+                for b in range(a + 1, len(idx)):
+                    if dist[a, b] >= best_d:
+                        continue
+                    ma, mb = masks[idx[a]], masks[idx[b]]
+                    shared = (ma & mb).bit_count()
+                    smaller = min(ma.bit_count(), mb.bit_count())
+                    if shared / max(smaller, 1) > max_conflict:
+                        continue
+                    best, best_d = (int(idx[a]), int(idx[b])), float(dist[a, b])
+            if best is None:
+                break
+            left, right = best
+            sums[left] += sums[right]
+            centroids[left] = sums[left] / max(float(np.linalg.norm(sums[left])), _EPS)
+            masks[left] |= masks[right]
+            members[left].extend(members[right])
+            active[right] = False
+
+    import logging
+
+    log = logging.getLogger(__name__)
+    idx = np.flatnonzero(active)
+    log.warning("clusters=%d", len(idx))
+    for i in idx:
+        log.warning(
+            "cluster %d: rows=%d windows=%d", i, len(members[i]), masks[i].bit_count()
+        )
+    d = _cosine_distance(centroids[idx], centroids[idx].T)
+    log.warning("dist:\n%s", np.round(d, 2))
+
+    min_share = float(os.getenv("DIARIZATION_MIN_CLUSTER_SHARE", "0.03"))
+    if target is None and min_share > 0:
+        while True:
+            idx = np.flatnonzero(active)
+            if len(idx) < 2:
+                break
+            sizes = np.array([len(members[i]) for i in idx])
+            pos = int(np.argmin(sizes))
+            if sizes[pos] >= min_share * count:
+                break
+            src = int(idx[pos])
+            others = idx[idx != src]
+            dist = _cosine_distance(centroids[others], centroids[src])
+            dst = int(others[int(np.argmin(dist))])
+            sums[dst] += sums[src]
+            centroids[dst] = sums[dst] / max(float(np.linalg.norm(sums[dst])), _EPS)
+            masks[dst] |= masks[src]
+            members[dst].extend(members[src])
+            active[src] = False
+
     clusters = [members[index] for index in np.flatnonzero(active)]
     clusters.sort(key=min)
     for label, cluster in enumerate(clusters):
@@ -217,6 +278,8 @@ def cluster_embeddings(
                 window_indices=result.window_indices,
                 local_speakers=result.local_speakers,
             )
-            labels = _cluster_valid(base, num_speakers=num_speakers, threshold=threshold)
+            labels = _cluster_valid(
+                base, num_speakers=num_speakers, threshold=threshold
+            )
             return _assign_unreliable(result, labels, valid & ~reliable)
     return _cluster_valid(result, num_speakers=num_speakers, threshold=threshold)

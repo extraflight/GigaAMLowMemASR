@@ -1,6 +1,5 @@
 """Модуль загрузки и управления моделью GigaAM."""
 
-import os
 from pathlib import Path
 
 from ..config import (
@@ -12,9 +11,9 @@ from ..config import (
     ONNX_VAD_MODEL,
 )
 from ..utils.model_cache import hf_repo_is_cached
-from .asr.factory import create_backend_from_config
+from .asr.factory import create_backend
 from .asr.models import onnx_model_repo, validate_asr_model
-from .asr.types import ProgressCallback
+from .progress import ProgressCallback
 from .runtime_options import validate_onnx_provider
 
 
@@ -35,7 +34,9 @@ class ModelLoader:
         self.model = None
         self.device = None
         self._backend = None
-        self._requested_backend = (requested_backend or ASR_BACKEND).strip().lower() or ASR_BACKEND
+        self._requested_backend = (
+            requested_backend or ASR_BACKEND
+        ).strip().lower() or ASR_BACKEND
         self._model_name = model_name or ASR_MODEL
         self._model_revision = validate_asr_model(model_revision or ASR_MODEL)
         self._onnx_provider = onnx_provider or ONNX_PROVIDER
@@ -61,7 +62,9 @@ class ModelLoader:
 
     @property
     def backend_name(self) -> str:
-        return self._backend.name if self._backend is not None else self._requested_backend
+        return (
+            self._backend.name if self._backend is not None else self._requested_backend
+        )
 
     def _apply_requested_backend(self, requested_backend: str) -> None:
         requested = requested_backend.strip().lower()
@@ -78,12 +81,9 @@ class ModelLoader:
     def _ensure_backend(self) -> None:
         if self._backend is not None:
             return
-        backend, fallback_reason = create_backend_from_config(
+        backend, fallback_reason = create_backend(
             requested_backend=self._requested_backend,
-            model_name=self._model_name,
             model_revision=self._model_revision,
-            mlx_model_repo="",
-            allow_fallback=False,
             onnx_provider=self._onnx_provider,
             onnx_quantization=self._onnx_quantization,
             onnx_model_dir=self._onnx_model_dir,
@@ -111,7 +111,15 @@ class ModelLoader:
             self._sync_from_backend()
             return True
 
-        self._factory_error = f"{self._backend.name} не загрузился"
+        # Короткая причина из backend (если есть) — чтобы диагностика
+        # показывала реальную ошибку, а не общий текст.
+        cause = None
+        if hasattr(self._backend, "load_error"):
+            cause = self._backend.load_error()
+        if cause:
+            self._factory_error = f"{self._backend.name} не загрузился: {cause}"
+        else:
+            self._factory_error = f"{self._backend.name} не загрузился"
         return False
 
     def load_model(self, logger=None):
@@ -143,9 +151,12 @@ class ModelLoader:
 
         if logger:
             logger(f"Не удалось загрузить модель через движок {self._backend.name}")
-        self._factory_error = (
-            f"Не удалось загрузить модель через движок {self._backend.name if self._backend else 'неизвестный'}"
-        )
+        # _load_with_fallback уже мог записать точную причину — не затираем её.
+        if not self._factory_error:
+            self._factory_error = (
+                f"Не удалось загрузить модель через движок "
+                f"{self._backend.name if self._backend else 'неизвестный'}"
+            )
         return False
 
     def missing_asr_resources(self) -> tuple[str, ...]:
@@ -161,8 +172,10 @@ class ModelLoader:
             repo_id = onnx_model_repo(backend.model_revision)
             location = backend.model_location()
             directory = location.path
-            if directory is not None and Path(directory).is_dir() and any(
-                path.is_file() for path in Path(directory).rglob("*")
+            if (
+                directory is not None
+                and Path(directory).is_dir()
+                and any(path.is_file() for path in Path(directory).rglob("*"))
             ):
                 return ()
             return () if hf_repo_is_cached(repo_id) else (f"ONNX ASR: {repo_id}",)
@@ -281,7 +294,6 @@ class ModelLoader:
             "quantization": quantization,
             "provider_fallback_reason": provider_fallback_reason,
             "cache_root": self._bundle_download_root,
-            "repo": getattr(self, '_mlx_model_repo', None),
             "loader_loaded": self.is_loaded(),
             "error": self._factory_error,
         }

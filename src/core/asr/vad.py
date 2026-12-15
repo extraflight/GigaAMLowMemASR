@@ -1,29 +1,9 @@
-"""VAD-driven segmentation helpers shared by PyTorch and MLX ASR."""
+"""VAD-driven segmentation helpers (общие части long-form распознавания)."""
 
 from __future__ import annotations
 
-import inspect
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Protocol
-
-from ..devices import best_torch_device
-
-
-class SpeechRegion(Protocol):
-    start: float
-    end: float
-
-
-class SpeechTimeline(Protocol):
-    def support(self) -> Iterable[SpeechRegion]: ...
-
-
-class VadAnnotation(Protocol):
-    def get_timeline(self) -> SpeechTimeline: ...
-
-
-class VadPipeline(Protocol):
-    def __call__(self, audio_path: str) -> VadAnnotation: ...
 
 
 class VadSegmenter(Protocol):
@@ -37,79 +17,6 @@ class VadSegmenter(Protocol):
 
 class VadUnavailableError(RuntimeError):
     """The VAD model could not be initialized in the current runtime."""
-
-
-def resolve_vad_device(requested: str, *, torch_module=None) -> str:
-    """Resolve ``auto`` lazily so startup remains free of torch imports."""
-
-    normalized = (requested or "auto").strip().lower() or "auto"
-    if normalized != "auto":
-        return normalized
-    return best_torch_device(torch_module=torch_module)
-
-
-def load_pyannote_vad_pipeline(*, token: str | None, device: str) -> VadPipeline:
-    """Load segmentation-3.0 through the API exposed by the installed pyannote."""
-
-
-    from ...utils.pyannote_patch import apply_pyannote_patch
-
-    apply_pyannote_patch()
-
-    import torch
-    from pyannote.audio import Model
-    from pyannote.audio.pipelines import VoiceActivityDetection
-
-    parameters = inspect.signature(Model.from_pretrained).parameters
-    token_parameter = "token" if "token" in parameters else "use_auth_token"
-    model = Model.from_pretrained(
-        "pyannote/segmentation-3.0",
-        **{token_parameter: token},
-    )
-    if model is None:
-        raise ValueError("pyannote/segmentation-3.0: from_pretrained вернул None")
-
-    pipeline = VoiceActivityDetection(segmentation=model)
-    pipeline.instantiate({"min_duration_on": 0.0, "min_duration_off": 0.0})
-    pipeline.to(torch.device(device))
-    return pipeline
-
-
-class PyannoteVadSegmenter:
-    """Lazily detect speech boundaries through a pyannote VAD pipeline."""
-
-    def __init__(
-        self,
-        *,
-        token: str | None,
-        device: str,
-        pipeline_loader: Callable[..., VadPipeline] | None = None,
-    ):
-        self.token = token
-        self.device = device
-        self._pipeline_loader = pipeline_loader
-        self._pipeline: VadPipeline | None = None
-
-    @property
-    def pipeline(self) -> VadPipeline:
-        if self._pipeline is None:
-            loader = self._pipeline_loader or load_pyannote_vad_pipeline
-            try:
-                self._pipeline = loader(token=self.token, device=self.device)
-            except Exception as exc:
-                raise VadUnavailableError("VAD pipeline initialization failed") from exc
-        return self._pipeline
-
-    def segment_file(
-        self,
-        audio_path: str,
-        *,
-        audio_duration: float,
-    ) -> list[tuple[float, float]]:
-        annotation = self.pipeline(audio_path)
-        timeline = annotation.get_timeline().support()
-        regions = [(segment.start, segment.end) for segment in timeline]
-        return merge_speech_regions(regions, audio_duration=audio_duration)
 
 
 def merge_speech_regions(

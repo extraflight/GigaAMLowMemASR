@@ -1,26 +1,13 @@
 """
-Безопасная работа с JSON-файлами: атомарная запись и устойчивая загрузка.
+Безопасная запись файлов: атомарная запись текста.
 
 Атомарность достигается записью во временный файл в той же директории
 с последующим os.replace() — на POSIX и Windows это атомарная операция,
-поэтому падение/kill посреди записи не оставляет битый/усечённый JSON.
+поэтому падение/kill посреди записи не оставляет битый/усечённый файл.
 """
 
-import json
 import os
 import tempfile
-from typing import Any
-
-
-def load_json(path: str, default: Any) -> Any:
-    """Загружает JSON; при отсутствии файла или ошибке парсинга возвращает default."""
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, encoding='utf-8') as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return default
 
 
 def write_text_atomic(path: str | os.PathLike[str], text: str, *, encoding: str = "utf-8") -> None:
@@ -47,8 +34,3 @@ def write_text_atomic(path: str | os.PathLike[str], text: str, *, encoding: str 
             except OSError:
                 pass
         raise
-
-
-def save_json_atomic(path: str, data: Any):
-    """Атомарно сохраняет data как JSON в path."""
-    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2))

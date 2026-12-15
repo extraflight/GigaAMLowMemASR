@@ -5,12 +5,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
-
-from .atomic_json import save_json_atomic
 
 # ── Пути кэша ────────────────────────────────────────────────────────────────
 

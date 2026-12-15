@@ -6,12 +6,12 @@
 
 import logging
 import threading
-from typing import Callable, Optional
+from collections.abc import Callable
 
 
 class TelegramLogHandler(logging.Handler):
     """Logging handler, который отправляет сообщения в Telegram чат.
-    
+
     Использует callback для асинхронной отправки сообщений.
     """
 
@@ -63,7 +63,7 @@ class TelegramLogHandler(logging.Handler):
 
 class ProgressLogHandler(TelegramLogHandler):
     """Handler для сообщений прогресса.
-    
+
     Отправляет статусные сообщения (прогресс, загрузка и т.д.)
     и обновляет существующее status_message вместо создания новых.
     """
@@ -72,7 +72,7 @@ class ProgressLogHandler(TelegramLogHandler):
         self,
         chat_id: int,
         send_callback: Callable[[str], None],
-        update_callback: Optional[Callable[[str], None]] = None,
+        update_callback: Callable[[str], None] | None = None,
         level: int = logging.INFO,
     ):
         """
@@ -90,7 +90,7 @@ class ProgressLogHandler(TelegramLogHandler):
             msg = self.format(record)
             if len(msg) > 4000:
                 msg = msg[:3997] + "..."
-            
+
             # Для progress сообщений — пробуем обновить status_message
             if self._update_callback and record.levelno <= logging.INFO:
                 self._update_callback(msg)

@@ -31,7 +31,6 @@ class OnnxDiarizationBackend(SpeakerMappingMixin):
     ) -> None:
         self.provider = provider
         self.model_dir = model_dir
-        self.hf_token = None
         self._segmenter = segmenter or OnnxSegmentation(
             provider=provider,
             model_dir=model_dir,

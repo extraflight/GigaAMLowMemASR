@@ -9,7 +9,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .core.runtime_options import (
-    parse_bool,
     validate_backend_name,
     validate_onnx_provider,
 )
@@ -52,19 +51,13 @@ def project_env_path() -> Path:
     return Path(__file__).resolve().parent.parent / ".env"
 
 
-# HuggingFace кэш
-BUNDLED_MODELS_DIR = None
-
-
 def _setup_huggingface_cache():
-    global BUNDLED_MODELS_DIR
     try:
         from .utils.runtime_manager import bundled_hf_cache_dir, hf_cache_dir
 
-        BUNDLED_MODELS_DIR = bundled_hf_cache_dir()
+        bundled_hf_cache_dir()
         hf_dir = hf_cache_dir()
     except Exception:
-        BUNDLED_MODELS_DIR = None
         hf_dir = Path.home() / ".cache" / "huggingface"
 
     if 'HF_HOME' not in os.environ:
@@ -96,7 +89,6 @@ if HF_TOKEN and HF_TOKEN.startswith("hf_"):
     os.environ["HF_TOKEN"] = HF_TOKEN
 
 # Настройки модели
-MODEL_NAME = os.getenv("MODEL_NAME", "ai-sage/GigaAM-v3")
 MODEL_REVISION = os.getenv("MODEL_REVISION", "e2e_rnnt")
 
 # ASR backend — ONNX (PyTorch/MLX удалены)
@@ -129,28 +121,6 @@ else:
     STATS_FILE = os.path.expanduser(os.getenv("STATS_FILE", "processing_stats.json"))
     if not os.path.isabs(STATS_FILE):
         STATS_FILE = str(user_config_dir() / STATS_FILE)
-
-# Поддерживаемые форматы файлов (входные)
-SUPPORTED_FORMATS = (
-    'Media files',
-    '*.mp3 *.wav *.m4a *.aac *.mp4 *.avi *.mov *.mkv *.webm *.flac *.ogg *.wma *.qta *.3gp'
-)
-
-MEDIA_EXTENSIONS = (
-    '.mp3', '.wav', '.m4a', '.aac', '.mp4', '.avi', '.mov', '.mkv', '.webm',
-    '.flac', '.ogg', '.wma', '.qta', '.3gp'
-)
-
-# Форматы выходных файлов
-OUTPUT_FORMATS = {
-    'txt':                  'Текст (.txt)',
-    'txt_timecodes':        'Таймкоды (_timecodes.txt)',
-    'txt_diarize':          'Диаризация (_diarize.txt)',
-    'txt_diarize_timecodes': 'Диар.+тайм. (_diarize_timecodes.txt)',
-    'md':                   'Markdown (.md)',
-    'srt':                  'SRT (.srt)',
-    'vtt':                  'VTT (.vtt)',
-}
 
 # Telegram-бот
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")

@@ -13,11 +13,14 @@
 """
 
 import asyncio
+import base64
 import logging
 import os
+import struct
 import tempfile
 import time
-from typing import Any, Awaitable, Callable
+from datetime import date
+from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, Conflict
@@ -43,11 +46,12 @@ BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # лимит облачного Bot A
 PENDING_TTL_SEC = 15 * 60  # сколько ждём выбора режима
 TELETHON_IDLE_SEC = 120  # через сколько секунд простоя отключать Telethon
 MAX_INLINE_CHARS = 12000  # длиннее — отправляем .txt файлом
+PROGRESS_MIN_INTERVAL_SEC = 2.0  # не чаще одного редактирования за N секунд
 
 MIME_TO_EXT = {
     "audio/mpeg": ".mp3",
     "audio/wav": ".wav",
-    "audio/mp4": ".m4a",
+    "audio/mp4": ".mp4",
     "audio/aac": ".aac",
     "audio/ogg": ".ogg",
     "audio/flac": ".flac",
@@ -56,13 +60,9 @@ MIME_TO_EXT = {
 }
 KNOWN_EXT = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".webm", ".mp4"}
 
-import base64
-import struct
-
 _FILE_REFERENCE_FLAG = 1 << 25
 _WEB_LOCATION_FLAG = 1 << 24
-# VoiceNote, Video, Document, Audio, Animation, VideoNote, DocumentAsFile
-_DOCUMENT_TYPES = {3, 4, 5, 9, 10, 13, 17}
+_DOCUMENT_TYPES = {-1, -2}
 
 
 def _rle_decode(data: bytes) -> bytes:
@@ -117,6 +117,7 @@ def parse_bot_file_id(file_id: str) -> tuple[int, int, int, bytes]:
     media_id, access_hash = struct.unpack_from("<qq", data, pos)
     return dc_id, media_id, access_hash, file_reference
 
+
 class LargeFileDownloader:
     """Ленивый Telethon-клиент (bot-токен) только для скачивания больших файлов.
 
@@ -144,7 +145,9 @@ class LargeFileDownloader:
             if self._client is None or not self._client.is_connected():
                 from telethon import TelegramClient  # noqa: PLC0415
 
-                client = TelegramClient(self._session, int(self._api_id), self._api_hash)
+                client = TelegramClient(
+                    self._session, int(self._api_id), self._api_hash
+                )
                 await client.start(bot_token=self._bot_token)
                 self._client = client
             return self._client
@@ -218,6 +221,8 @@ class TelegramSpeechBot:
         self.recognizer = build_recognizer(enable_diarization=True, num_speakers=None)
         self.large_files = LargeFileDownloader(self.token)
         self.usage: dict[int, int] = {}
+        self._usage_day = date.today()
+        self._claimed: dict[tuple[int, int], float] = {}  # key -> monotonic-время
         # (chat_id, status_message_id) -> {audio_path, message, status, expire_task}
         self._pending_audio: dict[tuple[int, int], dict[str, Any]] = {}
         self.setup_handlers()
@@ -229,17 +234,81 @@ class TelegramSpeechBot:
             self._safe_unlink(pending["audio_path"])
         self._pending_audio.clear()
 
+    @staticmethod
+    def _parse_callback_data(callback_data: str) -> tuple[str, int, str | None]:
+        parts = (callback_data or "").split(":")
+        if len(parts) < 2:
+            return "", 0, None
+
+        choice = parts[0]
+        try:
+            message_id = int(parts[1])
+        except ValueError:
+            return choice, 0, parts[2] if len(parts) > 2 else None
+
+        speaker_count = parts[2] if len(parts) > 2 else None
+        return choice, message_id, speaker_count
+
+    @staticmethod
+    def _build_auto_speaker_keyboard(message_id: int) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Авто",
+                        callback_data=f"diarization_auto:{message_id}:auto",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        str(speaker_count),
+                        callback_data=f"diarization_auto:{message_id}:{speaker_count}",
+                    )
+                    for speaker_count in (2, 3, 4, 5)
+                ],
+            ]
+        )
+
+    @staticmethod
+    def _build_mode_keyboard(message_id: int) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🏥 Врач-Пациент",
+                        callback_data=f"diarization_medical:{message_id}",
+                    ),
+                    InlineKeyboardButton(
+                        "🚗 Авто", callback_data=f"diarization_auto_menu:{message_id}"
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        "📝 Текст без разметки",
+                        callback_data=f"diarization_none:{message_id}",
+                    )
+                ],
+            ]
+        )
+
     def setup_handlers(self) -> None:
         self.app.add_handler(CommandHandler("start", self.start))
         self.app.add_handler(CommandHandler("help", self.help))
         self.app.add_handler(CommandHandler("stats", self.stats))
         self.app.add_handler(
             MessageHandler(
-                filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, self.handle_audio
+                filters.VOICE
+                | filters.AUDIO
+                | filters.VIDEO_NOTE
+                | filters.VIDEO
+                | filters.Document.AUDIO,
+                self.handle_audio,
             )
         )
         self.app.add_handler(
-            CallbackQueryHandler(self.handle_diarization_choice, pattern="^diarization_")
+            CallbackQueryHandler(
+                self.handle_diarization_choice, pattern="^diarization_"
+            )
         )
 
     # ------------------------------------------------------------------ команды
@@ -268,7 +337,14 @@ class TelegramSpeechBot:
             "- Работает без PyTorch и токенов"
         )
 
+    def _reset_usage_if_new_day(self) -> None:
+        today = date.today()
+        if today != self._usage_day:
+            self.usage.clear()
+            self._usage_day = today
+
     async def stats(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self._reset_usage_if_new_day()
         total = sum(self.usage.values())
         user_id = update.effective_user.id
 
@@ -280,6 +356,21 @@ class TelegramSpeechBot:
 
     # -------------------------------------------------------------- приём аудио
 
+    def _was_claimed(self, key: tuple[int, int]) -> bool:
+        now = time.monotonic()
+        for k, t in list(self._claimed.items()):  # ленивая чистка
+            if now - t > PENDING_TTL_SEC:
+                del self._claimed[k]
+        return key in self._claimed
+
+    async def _answer_missing_pending(self, query, key: tuple[int, int]) -> None:
+        if self._was_claimed(key):
+            await query.answer("⏳ Это аудио уже обрабатывается.", show_alert=True)
+        else:
+            await query.answer(
+                "⏰ Время вышло! Отправьте аудио заново.", show_alert=True
+            )
+
     async def handle_audio(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -288,7 +379,7 @@ class TelegramSpeechBot:
             return
 
         chat_id = update.effective_chat.id
-        media = message.voice or message.audio or message.video_note
+        media = message.voice or message.audio or message.video_note or message.document
         if media is None:
             return
 
@@ -312,23 +403,7 @@ class TelegramSpeechBot:
             }
             mid = status_message.message_id
 
-            keyboard = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "🏥 Врач-Пациент", callback_data=f"diarization_medical:{mid}"
-                        ),
-                        InlineKeyboardButton(
-                            "🚗 Авто", callback_data=f"diarization_auto:{mid}"
-                        ),
-                    ],
-                    [
-                        InlineKeyboardButton(
-                            "📝 Текст без разметки", callback_data=f"diarization_none:{mid}"
-                        ),
-                    ],
-                ]
-            )
+            keyboard = self._build_mode_keyboard(mid)
             await status_message.edit_text(
                 "Выберите режим обработки:\n\n"
                 "🏥 Врач-Пациент — 2 спикера\n"
@@ -337,14 +412,14 @@ class TelegramSpeechBot:
                 reply_markup=keyboard,
             )
 
-        except Exception as exc:
+        except Exception:
             logger.exception("Audio download failed")
             if audio_path:
                 self._pending_audio.pop((chat_id, status_message.message_id), None)
                 self._safe_unlink(audio_path)
             try:
                 await status_message.edit_text(
-                    f"❌ Не удалось загрузить аудио: {exc}\nОтправьте файл ещё раз."
+                    "❌ Не удалось загрузить аудио. Отправьте файл ещё раз."
                 )
             except Exception:
                 pass
@@ -371,27 +446,50 @@ class TelegramSpeechBot:
             return
 
         chat_id = query.message.chat.id
-        choice, _, mid = (query.data or "").partition(":")
-        key = (chat_id, int(mid)) if mid.isdigit() else (chat_id, query.message.message_id)
+        choice, mid, speaker_count = self._parse_callback_data(query.data or "")
+        key = (chat_id, mid) if mid else (chat_id, query.message.message_id)
 
-        pending = self._pending_audio.pop(key, None)
+        pending = self._pending_audio.get(key)
         if not pending:
-            await query.answer("⏰ Время вышло! Отправьте аудио заново.", show_alert=True)
+            await self._answer_missing_pending(query, key)
             return
-        pending["expire_task"].cancel()
 
         audio_path = pending["audio_path"]
         message = pending["message"]
+
+        if choice == "diarization_auto_menu":
+            await query.answer()
+            await query.message.edit_text(
+                "🚗 Выберите количество спикеров:",
+                reply_markup=self._build_auto_speaker_keyboard(mid),
+            )
+            return
+
+        pending = self._pending_audio.pop(key, None)
+        if not pending:
+            await self._answer_missing_pending(query, key)
+            return
+        pending["expire_task"].cancel()
 
         if choice == "diarization_medical":
             diarize, mode_name, num_speakers = True, "Врач-Пациент", 2
             speaker_names = {"speaker_1": "Врач", "speaker_2": "Пациент"}
             icon = "🏥"
         elif choice == "diarization_auto":
-            diarize, mode_name, num_speakers, speaker_names = True, "Авто", None, None
+            diarize, mode_name = True, "Авто"
+            if speaker_count in {None, "auto", ""}:
+                num_speakers = None
+            else:
+                num_speakers = int(speaker_count)
+            speaker_names = None
             icon = "🚗"
         else:
-            diarize, mode_name, num_speakers, speaker_names = False, "Без диаризации", None, None
+            diarize, mode_name, num_speakers, speaker_names = (
+                False,
+                "Без диаризации",
+                None,
+                None,
+            )
             icon = "📝"
 
         await query.answer()
@@ -426,7 +524,7 @@ class TelegramSpeechBot:
                 await status_message.delete()
             except Exception:
                 pass
-
+            self._reset_usage_if_new_day()
             self.usage[user_id] = self.usage.get(user_id, 0) + 1
 
             await message.reply_text(
@@ -447,34 +545,31 @@ class TelegramSpeechBot:
                 for chunk in split_text_for_telegram(transcript, max_chars=4000):
                     await message.reply_text(chunk)
 
-        except Exception as exc:
+        except Exception:
             logger.exception("Audio processing failed")
             try:
                 await status_message.delete()
             except Exception:
                 pass
-            await message.reply_text(
-                f'❌ Ошибка при обработке в режиме "{mode_name}"\n\n'
-                f"Техническая информация: {exc}"
-            )
+            await message.reply_text(f'❌ Ошибка при обработке в режиме "{mode_name}"')
 
     async def _transcribe_with_progress(
-        self,
-        audio_path: str,
-        *,
-        diarize: bool,
-        num_speakers: int | None,
-        speaker_names: dict[str, str] | None,
-        progress_callback: Callable[[str], Awaitable[None]],
-    ) -> tuple[str, dict]:
-        """Синхронное распознавание в потоке, event loop остаётся свободным."""
+        self, audio_path, *, diarize, num_speakers, speaker_names, progress_callback
+    ):
         loop = asyncio.get_running_loop()
+        last_sent = float("-inf")
+        last_text: str | None = None
 
         def send_progress(msg: str) -> None:
+            nonlocal last_sent, last_text
+            now = time.monotonic()
+            if msg == last_text or now - last_sent < PROGRESS_MIN_INTERVAL_SEC:
+                return
+            last_sent, last_text = now, msg
             try:
                 asyncio.run_coroutine_threadsafe(progress_callback(msg), loop)
             except Exception:
-                pass
+                logger.debug("Не удалось отправить прогресс", exc_info=True)
 
         return await asyncio.to_thread(
             self.recognizer.transcribe,

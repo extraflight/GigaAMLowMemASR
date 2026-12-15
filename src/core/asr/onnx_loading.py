@@ -5,8 +5,8 @@ onnx-asr 0.12 считает любой существующий ``local_dir`` �
 которым управляет приложение (см. ``OnnxModelLocation.offline=False``), нужен
 ``Manager.create_*(offline=False)``: он сначала берёт локальные файлы и только
 при их нехватке скачивает недостающие в тот же каталог. ``Manager`` уже
-используется для WeSpeaker (у SE нет публичной функции загрузки), версия
-onnx-asr закреплена в requirements.
+используется для WeSpeaker (у SE нет публичной функции загрузки). Требуемая
+версия onnx-asr закреплена в requirements.txt.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ def load_asr_model(
     quantization: str | None = None,
     providers: list[str] | None = None,
     preprocessor_config: dict | None = None,
+    sess_options: Any | None = None,
 ) -> Any:
     if offline is None:
         import onnx_asr  # noqa: PLC0415
@@ -33,10 +34,12 @@ def load_asr_model(
             quantization=quantization,
             providers=providers,
             preprocessor_config=preprocessor_config,
+            sess_options=sess_options,
         )
     from onnx_asr.loader import Manager  # noqa: PLC0415
 
     return Manager(
+        sess_options=sess_options,
         providers=providers,
         preprocessor_config=preprocessor_config,
     ).create_asr(model, path, quantization=quantization, offline=offline)
